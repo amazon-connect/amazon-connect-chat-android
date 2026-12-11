@@ -1,6 +1,10 @@
 package com.amazon.connect.chat.sdk
 
 import android.net.Uri
+import com.amazon.connect.chat.sdk.model.TranscriptData
+import org.robolectric.Shadows.shadowOf
+import kotlinx.coroutines.runBlocking
+import android.os.Looper
 import com.amazon.connect.chat.sdk.model.ChatDetails
 import com.amazon.connect.chat.sdk.model.ChatEvent
 import com.amazon.connect.chat.sdk.model.ChatEventPayload
@@ -287,6 +291,7 @@ class ChatSessionImplTest {
             "onChatRehydrated" to { callback: (Event?) -> Unit -> chatSession.onChatRehydrated = callback },
             "onParticipantJoined" to { callback: (Event?) -> Unit -> chatSession.onParticipantJoined = callback },
             "onParticipantLeft" to { callback: (Event?) -> Unit -> chatSession.onParticipantLeft = callback },
+            "onAuthenticationEvent" to { callback: (Event?) -> Unit -> chatSession.onAuthenticationEvent = callback },
             "onChatEnded" to { callback: (Event?) -> Unit -> chatSession.onChatEnded = callback }
         )
 
@@ -312,6 +317,7 @@ class ChatSessionImplTest {
                 "onChatRehydrated" -> chatSession.onChatRehydrated?.invoke(testEvent)
                 "onParticipantJoined" -> chatSession.onParticipantJoined?.invoke(testEvent)
                 "onParticipantLeft" -> chatSession.onParticipantLeft?.invoke(testEvent)
+                "onAuthenticationEvent" -> chatSession.onAuthenticationEvent?.invoke(testEvent)
                 "onChatEnded" -> chatSession.onChatEnded?.invoke(testEvent)
             }
 
@@ -436,4 +442,37 @@ class ChatSessionImplTest {
         assertTrue("Even past session events should trigger callbacks when emitted", deliveredCallbackInvoked)
     }
 
+    @Test
+    fun test_authenticationEvent_fromChatService_invokesOnAuthenticationEvent() {
+        val events = MutableSharedFlow<ChatEventPayload>(extraBufferCapacity = 10)
+        `when`(chatService.eventPublisher).thenReturn(events)
+        `when`(chatService.transcriptPublisher).thenReturn(MutableSharedFlow<TranscriptItem>())
+        `when`(chatService.transcriptListPublisher).thenReturn(MutableSharedFlow<TranscriptData>())
+        `when`(chatService.chatSessionStatePublisher).thenReturn(MutableSharedFlow<Boolean>())
+        val chatDetails = ChatDetails(participantToken = "token")
+        runBlocking { `when`(chatService.createChatSession(chatDetails)).thenReturn(Result.success(true)) }
+
+        val received = mutableListOf<Event?>()
+        var transferFailedCalls = 0
+        chatSession.onAuthenticationEvent = { received.add(it) }
+        chatSession.onTransferFailed = { transferFailedCalls++ }
+
+        runBlocking { chatSession.connect(chatDetails) }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val initiated = Event(
+            id = "auth-1",
+            timeStamp = "2026-12-10T10:00:00.000Z",
+            contentType = ContentType.AUTHENTICATION_INITIATED.type,
+            text = "{\"SessionId\":\"session-1\"}"
+        )
+        val succeeded = initiated.copy(id = "auth-2", contentType = ContentType.AUTHENTICATION_SUCCESSFUL.type)
+        assertTrue(events.tryEmit(ChatEventPayload(ChatEvent.Authentication, initiated)))
+        assertTrue(events.tryEmit(ChatEventPayload(ChatEvent.Authentication, succeeded)))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(listOf(initiated, succeeded), received)
+        assertEquals("{\"SessionId\":\"session-1\"}", received.first()?.text)
+        assertEquals("Authentication events must not reach other callbacks", 0, transferFailedCalls)
+    }
 }

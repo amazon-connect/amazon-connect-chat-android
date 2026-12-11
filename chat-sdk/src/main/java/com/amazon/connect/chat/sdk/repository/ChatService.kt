@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import java.net.URL
 import java.util.Timer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 import javax.inject.Inject
 import kotlin.concurrent.schedule
@@ -225,6 +226,12 @@ class ChatServiceImpl @Inject constructor(
 
     @VisibleForTesting
     private var transcriptDict = mutableMapOf<String, TranscriptItem>()
+
+    /**
+     * IDs of Authenticate Customer events already published as [ChatEvent.Authentication], so neither a
+     * reconnect catch-up nor a live frame that overlaps it fires the same event twice.
+     */
+    private val deliveredAuthenticationEventIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     @VisibleForTesting
     internal var internalTranscript = mutableListOf<TranscriptItem>()
     @VisibleForTesting
@@ -330,6 +337,10 @@ class ChatServiceImpl @Inject constructor(
                     ChatEvent.ConnectionBroken -> SDKLogger.logger.logDebug { "Connection Broken" }
                     ChatEvent.DeepHeartBeatFailure -> {
                         SDKLogger.logger.logDebug { "Deep Heartbeat Failure" }
+                    }
+                    ChatEvent.Authentication -> {
+                        eventWithData.eventObject?.let { publishAuthenticationEventOnce(it) }
+                        return@collect
                     }
                     else -> {
                         // Other ChatEvents (Typing, MessageDelivered, MessageRead, ParticipantActive, etc.) 
@@ -866,8 +877,31 @@ class ChatServiceImpl @Inject constructor(
             id = lastItem.id
         }
 
+        // Snapshot before fetching: getTranscript adds the fetched items to internalTranscript.
+        val knownItemIds = transcriptSnapshot().map { it.id }.toSet()
+
         // Fetch the transcript starting from the last item
-        fetchTranscriptWith(startPosition)
+        fetchTranscriptWith(startPosition, knownItemIds)
+    }
+
+    /**
+     * Authenticate Customer events that arrived while the WebSocket was down (for example, while the
+     * app was in the background during a browser sign-in) only come back through the catch-up
+     * transcript, which marks every item as past-session. Publish the ones the app has not seen, in
+     * transcript order, so the app does not miss an `initiated` or `succeeded` event.
+     */
+    private suspend fun publishMissedAuthenticationEvents(items: List<TranscriptItem>, knownItemIds: Set<String>) {
+        items.filterIsInstance<Event>()
+            .filter { ContentType.isAuthenticationEvent(it.contentType) && it.id !in knownItemIds }
+            .forEach { publishAuthenticationEventOnce(it) }
+    }
+
+    private suspend fun publishAuthenticationEventOnce(event: Event) {
+        if (event.id.isNotEmpty() && !deliveredAuthenticationEventIds.add(event.id)) {
+            SDKLogger.logger.logDebug { "Skipping already delivered authentication event ${event.id}" }
+            return
+        }
+        _eventPublisher.emit(ChatEventPayload(ChatEvent.Authentication, event))
     }
 
     private fun isItemInInternalTranscript(Id: String?): Boolean {
@@ -880,17 +914,18 @@ class ChatServiceImpl @Inject constructor(
         return false
     }
 
-    private suspend fun fetchTranscriptWith(startPosition: StartPosition?) {
+    private suspend fun fetchTranscriptWith(startPosition: StartPosition?, knownItemIds: Set<String>) {
         getTranscript(startPosition = startPosition,
             scanDirection = ScanDirection.FORWARD,
             sortKey = SortKey.ASCENDING,
             maxResults = 100,
             nextToken = null).onSuccess { transcriptResponse ->
+            publishMissedAuthenticationEvents(transcriptResponse.transcript, knownItemIds)
             val lastItem = transcriptResponse.transcript.lastOrNull()
             if (transcriptResponse.nextToken?.isNotEmpty() == true && lastItem != null) {
                 val newStartPosition = StartPosition { id = lastItem.id }
                 if (!isItemInInternalTranscript(lastItem?.id)) {
-                    fetchTranscriptWith(startPosition = newStartPosition)
+                    fetchTranscriptWith(startPosition = newStartPosition, knownItemIds = knownItemIds)
                 }
             }
         }.onFailure { error ->
@@ -1082,6 +1117,7 @@ class ChatServiceImpl @Inject constructor(
             transcriptDict = mutableMapOf()
             internalTranscript = mutableListOf()
         }
+        deliveredAuthenticationEventIds.clear()
 
         typingIndicatorTimer?.cancel()
         throttleTypingEventTimer?.cancel()

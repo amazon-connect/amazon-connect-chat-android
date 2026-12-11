@@ -171,6 +171,12 @@ interface ChatSession {
     var onParticipantLeft: ((Event?) -> Unit)?
     var onTransferSucceeded: ((Event?) -> Unit)?
     var onTransferFailed: ((Event?) -> Unit)?
+    /**
+     * Authenticate Customer flow block events in the current session, including events missed while
+     * the WebSocket was disconnected. Check `event.contentType` for which one; `event.text` holds the
+     * event's `Content` JSON (`{"SessionId": ...}`).
+     */
+    var onAuthenticationEvent: ((Event?) -> Unit)?
     var onChatEnded: ((Event?) -> Unit)?
     var isChatSessionActive: Boolean
 }
@@ -196,6 +202,7 @@ class ChatSessionImpl @Inject constructor(private val chatService: ChatService) 
     override var onParticipantLeft: ((Event?) -> Unit)? = null
     override var onTransferSucceeded: ((Event?) -> Unit)? = null
     override var onTransferFailed: ((Event?) -> Unit)? = null
+    override var onAuthenticationEvent: ((Event?) -> Unit)? = null
     override var onChatEnded: ((Event?) -> Unit)? = null
     override var onChatSessionStateChanged: ((Boolean) -> Unit)? = null
     override var isChatSessionActive: Boolean = false
@@ -260,6 +267,9 @@ class ChatSessionImpl @Inject constructor(private val chatService: ChatService) 
                     }
                     ChatEvent.TransferFailed -> {
                         onTransferFailed?.invoke(eventWithData.eventObject)
+                    }
+                    ChatEvent.Authentication -> {
+                        onAuthenticationEvent?.invoke(eventWithData.eventObject)
                     }
                 }
             }

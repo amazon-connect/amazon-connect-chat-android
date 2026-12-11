@@ -687,6 +687,30 @@ Callback for when a participant leaves the chat. See [Event](#event).
 var onParticipantLeft: ((Event?) -> Unit)?
 ```
 --------------------
+#### `ChatSession.onAuthenticationEvent`
+Callback for Authenticate Customer flow block events in the current session. `event.contentType` is one of the `application/vnd.amazonaws.connect.event.authentication.*` types (initiated, succeeded, failed, timeout, expired, cancelled). `event.text` is the event's `Content` JSON string, which holds the `SessionId` for `GetAuthenticationUrl`. See [Event](#event).
+
+Events that arrive while the WebSocket is disconnected (for example, while the app is in the background during a browser sign-in) are delivered once the connection is re-established and the missed transcript is fetched, in transcript order. Each event is delivered at most once. Events loaded with the transcript when a chat is started or resumed appear in the transcript only and do not trigger this callback.
+
+```
+var onAuthenticationEvent: ((Event?) -> Unit)?
+```
+
+Example: get the sign-in URL when the flow starts authentication.
+
+```kotlin
+chatSession.onAuthenticationEvent = { event ->
+    if (event?.contentType == ContentType.AUTHENTICATION_INITIATED.type) {
+        val sessionId = event.text?.let { runCatching { JSONObject(it).getString("SessionId") }.getOrNull() }
+        val connectionToken = chatSession.getConnectionDetailsProvider().getConnectionDetails()?.connectionToken
+        if (sessionId != null && connectionToken != null) {
+            // Call GetAuthenticationUrl with sessionId, your redirect URI, and connectionToken.
+        }
+    }
+}
+```
+
+--------------------
 
 ## Classes and Structs
 
