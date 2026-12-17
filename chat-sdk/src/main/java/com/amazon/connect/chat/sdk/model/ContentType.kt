@@ -38,6 +38,15 @@ enum class ContentType(val type: String){
         fun fromType(type: String): ContentType? {
             return entries.find { it.type.equals(type, ignoreCase = true) }
         }
+
+        /** Authenticate Customer flow block events, delivered through `ChatSession.onAuthenticationEvent`. */
+        val authenticationEvents: Set<ContentType> = setOf(
+            AUTHENTICATION_INITIATED, AUTHENTICATION_SUCCESSFUL, AUTHENTICATION_FAILED,
+            AUTHENTICATION_TIMEOUT, AUTHENTICATION_EXPIRED, AUTHENTICATION_CANCELLED
+        )
+
+        fun isAuthenticationEvent(type: String): Boolean =
+            fromType(type)?.let { it in authenticationEvents } ?: false
     }
 }
 
@@ -71,6 +80,8 @@ enum class ChatEvent {
     ParticipantLeft,
     TransferSucceeded,
     TransferFailed,
+    /** Authenticate Customer flow block event; check `Event.contentType` for which one. */
+    Authentication,
 }
 
 data class ChatEventPayload(
