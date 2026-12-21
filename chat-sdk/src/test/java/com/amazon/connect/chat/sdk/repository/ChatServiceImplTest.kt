@@ -1304,10 +1304,15 @@ class ChatServiceImplTest {
         }
     }
 
-    /** Starts a chat, seeds the transcript with [knownItems], and returns the collected service events. */
+    /**
+     * Starts a chat, seeds the transcript with [knownItems], and returns the collected service events.
+     * The catch-up returns [catchUpItems] first, then each of [nextPages] in order; every page but the
+     * last has a next token.
+     */
     private suspend fun TestScope.reconnectWithCatchUp(
         knownItems: List<TranscriptItem>,
         catchUpItems: List<Item>,
+        nextPages: List<List<Item>> = emptyList(),
         beforeReconnect: suspend () -> Unit = {}
     ): List<ChatEventPayload> {
         `when`(connectionDetailsProvider.getConnectionDetails()).thenReturn(createMockConnectionDetails("valid_token"))
@@ -1315,11 +1320,15 @@ class ChatServiceImplTest {
         advanceUntilIdle()
         stubTranscriptItemParsing()
 
-        val response = mock<GetTranscriptResponse>()
-        `when`(response.initialContactId).thenReturn("")
-        `when`(response.transcript).thenReturn(catchUpItems)
-        `when`(response.nextToken).thenReturn(null)
-        `when`(awsClient.getTranscript(anyOrNull())).thenReturn(Result.success(response))
+        val pages = listOf(catchUpItems) + nextPages
+        val responses = pages.mapIndexed { index, items ->
+            val response = mock<GetTranscriptResponse>()
+            `when`(response.initialContactId).thenReturn("")
+            `when`(response.transcript).thenReturn(items)
+            `when`(response.nextToken).thenReturn(if (index < pages.lastIndex) "page-${index + 2}" else null)
+            Result.success(response)
+        }
+        `when`(awsClient.getTranscript(anyOrNull())).thenReturn(responses.first(), *responses.drop(1).toTypedArray())
         chatService.internalTranscript.addAll(knownItems)
 
         val events = mutableListOf<ChatEventPayload>()
@@ -1389,5 +1398,38 @@ class ChatServiceImplTest {
         val events = reconnectWithCatchUp(knownItems = listOf(lastKnown), catchUpItems = listOf(catchUpMessage))
 
         assertTrue(events.none { it.chatEvent == ChatEvent.Authentication })
+    }
+
+    @Test
+    fun test_reconnect_withAuthenticationEventOnFirstPage_stillFetchesNextPage() = runTest {
+        val lastKnown = Message(id = "msg-1", timeStamp = "2026-12-08T10:00:00.000Z", participant = "CUSTOMER", contentType = "text/plain", text = "Hi")
+        fun agentMessage(id: String, time: String) = Item {
+            this.id = id
+            contentType = "text/plain"
+            type = ChatItemType.Message
+            absoluteTime = time
+            content = "Message $id"
+            participantRole = ParticipantRole.Agent
+        }
+
+        // Publishing the page-1 event suspends; catch-up must still continue to page 2.
+        val events = reconnectWithCatchUp(
+            knownItems = listOf(lastKnown),
+            catchUpItems = listOf(
+                authItem("auth-initiated", ContentType.AUTHENTICATION_INITIATED, "2026-12-08T10:01:00.000Z"),
+                agentMessage("msg-page-1", "2026-12-08T10:02:00.000Z")
+            ),
+            nextPages = listOf(listOf(
+                agentMessage("msg-page-2", "2026-12-08T10:03:00.000Z"),
+                authItem("auth-succeeded", ContentType.AUTHENTICATION_SUCCESSFUL, "2026-12-08T10:04:00.000Z")
+            ))
+        )
+
+        verify(awsClient, times(2)).getTranscript(anyOrNull())
+        assertEquals(
+            listOf("auth-initiated", "auth-succeeded"),
+            events.filter { it.chatEvent == ChatEvent.Authentication }.map { it.eventObject?.id }
+        )
+        assertTrue("Page 2 messages must not be lost", chatService.internalTranscript.any { it.id == "msg-page-2" })
     }
 }

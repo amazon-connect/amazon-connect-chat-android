@@ -692,6 +692,8 @@ Callback for Authenticate Customer flow block events in the current session. `ev
 
 Events that arrive while the WebSocket is disconnected (for example, while the app is in the background during a browser sign-in) are delivered once the connection is re-established and the missed transcript is fetched, in transcript order. Each event is delivered at most once. Events loaded with the transcript when a chat is started or resumed appear in the transcript only and do not trigger this callback.
 
+The callback therefore misses an `initiated` event in two cases: the flow reaches the Authenticate Customer block before the WebSocket connects, or the app is restarted and resumes the chat while sign-in is pending. To cover both, check the transcript from `onTranscriptUpdated` when a chat starts or resumes. If the latest authentication event is `initiated` and no later succeeded, failed, timeout, expired or cancelled event follows it, sign-in is still pending, and its `text` holds the `SessionId`. `GetAuthenticationUrl` only accepts a `SessionId` within one minute of the `initiated` event. After that, the flow waits until the block's timeout.
+
 ```
 var onAuthenticationEvent: ((Event?) -> Unit)?
 ```

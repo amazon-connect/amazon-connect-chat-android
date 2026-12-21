@@ -920,13 +920,14 @@ class ChatServiceImpl @Inject constructor(
             sortKey = SortKey.ASCENDING,
             maxResults = 100,
             nextToken = null).onSuccess { transcriptResponse ->
-            publishMissedAuthenticationEvents(transcriptResponse.transcript, knownItemIds)
             val lastItem = transcriptResponse.transcript.lastOrNull()
-            if (transcriptResponse.nextToken?.isNotEmpty() == true && lastItem != null) {
-                val newStartPosition = StartPosition { id = lastItem.id }
-                if (!isItemInInternalTranscript(lastItem?.id)) {
-                    fetchTranscriptWith(startPosition = newStartPosition, knownItemIds = knownItemIds)
-                }
+            // Decide before publishing: the publish suspends, which lets this page's items land in
+            // internalTranscript, and then the check below would wrongly stop the catch-up.
+            val shouldFetchNextPage = transcriptResponse.nextToken?.isNotEmpty() == true && lastItem != null &&
+                !isItemInInternalTranscript(lastItem.id)
+            publishMissedAuthenticationEvents(transcriptResponse.transcript, knownItemIds)
+            if (shouldFetchNextPage && lastItem != null) {
+                fetchTranscriptWith(startPosition = StartPosition { id = lastItem.id }, knownItemIds = knownItemIds)
             }
         }.onFailure { error ->
             SDKLogger.logger.logError { "Error fetching transcript with startPosition $startPosition: ${error.localizedMessage}" }
