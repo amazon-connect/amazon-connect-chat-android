@@ -179,6 +179,9 @@ interface ChatService {
     val chatSessionStatePublisher: SharedFlow<Boolean>
 }
 
+/** Upper bound on pages fetched in one reconnect catch-up (100 items each). */
+private const val MAX_CATCH_UP_PAGES = 50
+
 class ChatServiceImpl @Inject constructor(
     private val context: Context,
     private val defaultAwsClient: AWSClient,
@@ -232,6 +235,14 @@ class ChatServiceImpl @Inject constructor(
      * reconnect catch-up nor a live frame that overlaps it fires the same event twice.
      */
     private val deliveredAuthenticationEventIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Transcript item IDs known when the WebSocket last broke. Authentication events that are not in
+     * this set when the connection comes back arrived while it was down, even if the app's own
+     * getTranscript call stored them in the meantime. Null while connected.
+     */
+    @Volatile
+    private var transcriptIdsAtDisconnect: Set<String>? = null
     @VisibleForTesting
     internal var internalTranscript = mutableListOf<TranscriptItem>()
     @VisibleForTesting
@@ -334,7 +345,13 @@ class ChatServiceImpl @Inject constructor(
                         connectionDetailsProvider.setChatSessionState(false)
                     }
 
-                    ChatEvent.ConnectionBroken -> SDKLogger.logger.logDebug { "Connection Broken" }
+                    ChatEvent.ConnectionBroken -> {
+                        SDKLogger.logger.logDebug { "Connection Broken" }
+                        // Keep the first snapshot if the connection breaks again before it recovers.
+                        if (transcriptIdsAtDisconnect == null) {
+                            transcriptIdsAtDisconnect = transcriptSnapshot().map { it.id }.toSet()
+                        }
+                    }
                     ChatEvent.DeepHeartBeatFailure -> {
                         SDKLogger.logger.logDebug { "Deep Heartbeat Failure" }
                     }
@@ -868,32 +885,47 @@ class ChatServiceImpl @Inject constructor(
     }
 
     private suspend fun fetchReconnectedTranscript() {
+        // Items known before the connection broke; items after that are new to the app.
+        val knownItemIds = transcriptIdsAtDisconnect ?: transcriptSnapshot().map { it.id }.toSet()
+
         val lastItem = synchronized(transcriptLock) {
             internalTranscript.lastOrNull { (it as? Message)?.metadata?.status != MessageStatus.Failed }
-        } ?: return
-
-        // Construct the start position from the last item
-        val startPosition = StartPosition {
-            id = lastItem.id
         }
 
-        // Snapshot before fetching: getTranscript adds the fetched items to internalTranscript.
-        val knownItemIds = transcriptSnapshot().map { it.id }.toSet()
+        // Fetch the transcript starting from the last item, following nextToken across pages
+        val caughtUpItems = if (lastItem != null) {
+            fetchTranscriptWith(StartPosition { id = lastItem.id })
+        } else {
+            emptyList()
+        }
 
-        // Fetch the transcript starting from the last item
-        fetchTranscriptWith(startPosition, knownItemIds)
+        publishMissedAuthenticationEvents(transcriptSnapshot() + caughtUpItems, knownItemIds)
+        transcriptIdsAtDisconnect = null
     }
 
     /**
      * Authenticate Customer events that arrived while the WebSocket was down (for example, while the
-     * app was in the background during a browser sign-in) only come back through the catch-up
-     * transcript, which marks every item as past-session. Publish the ones the app has not seen, in
-     * transcript order, so the app does not miss an `initiated` or `succeeded` event.
+     * app was in the background during a browser sign-in) only come back through the transcript: the
+     * catch-up after reconnecting, or a getTranscript call the app made in the meantime. Publish the
+     * ones the app has not seen, in transcript order.
+     *
+     * An `initiated` event followed by a later authentication event is skipped: that sign-in already
+     * has a result, and delivering `initiated` would make the app start it again.
      */
     private suspend fun publishMissedAuthenticationEvents(items: List<TranscriptItem>, knownItemIds: Set<String>) {
-        items.filterIsInstance<Event>()
+        val missed = items.filterIsInstance<Event>()
             .filter { ContentType.isAuthenticationEvent(it.contentType) && it.id !in knownItemIds }
-            .forEach { publishAuthenticationEventOnce(it) }
+            .distinctBy { it.id }
+            .sortedBy { it.timeStamp }
+        missed.forEachIndexed { index, event ->
+            val superseded = event.contentType == ContentType.AUTHENTICATION_INITIATED.type && index < missed.lastIndex
+            if (superseded) {
+                SDKLogger.logger.logDebug { "Skipping authentication event ${event.id}: a later authentication event follows it" }
+                deliveredAuthenticationEventIds.add(event.id)
+            } else {
+                publishAuthenticationEventOnce(event)
+            }
+        }
     }
 
     private suspend fun publishAuthenticationEventOnce(event: Event) {
@@ -904,34 +936,32 @@ class ChatServiceImpl @Inject constructor(
         _eventPublisher.emit(ChatEventPayload(ChatEvent.Authentication, event))
     }
 
-    private fun isItemInInternalTranscript(Id: String?): Boolean {
-        if (Id == null) return false
-        for (item in transcriptSnapshot().reversed()) {
-            if (item.id == Id) {
-                return true
+    /**
+     * Fetches every page after [startPosition] by following the returned nextToken, and returns the
+     * items in order. Paging stops at a page with no nextToken or no items, after a failed request,
+     * or after [MAX_CATCH_UP_PAGES] pages.
+     */
+    private suspend fun fetchTranscriptWith(startPosition: StartPosition): List<TranscriptItem> {
+        val items = mutableListOf<TranscriptItem>()
+        var nextToken: String? = null
+        var pages = 0
+        do {
+            val page = getTranscript(startPosition = startPosition,
+                scanDirection = ScanDirection.FORWARD,
+                sortKey = SortKey.ASCENDING,
+                maxResults = 100,
+                nextToken = nextToken).onFailure { error ->
+                SDKLogger.logger.logError { "Error fetching transcript with startPosition $startPosition: ${error.localizedMessage}" }
+            }.getOrNull() ?: break
+            pages++
+            items += page.transcript
+            nextToken = page.nextToken?.takeIf { it.isNotEmpty() && page.transcript.isNotEmpty() }
+            if (nextToken != null && pages >= MAX_CATCH_UP_PAGES) {
+                SDKLogger.logger.logWarn { "Stopping transcript catch-up after $pages pages" }
+                break
             }
-        }
-        return false
-    }
-
-    private suspend fun fetchTranscriptWith(startPosition: StartPosition?, knownItemIds: Set<String>) {
-        getTranscript(startPosition = startPosition,
-            scanDirection = ScanDirection.FORWARD,
-            sortKey = SortKey.ASCENDING,
-            maxResults = 100,
-            nextToken = null).onSuccess { transcriptResponse ->
-            val lastItem = transcriptResponse.transcript.lastOrNull()
-            // Decide before publishing: the publish suspends, which lets this page's items land in
-            // internalTranscript, and then the check below would wrongly stop the catch-up.
-            val shouldFetchNextPage = transcriptResponse.nextToken?.isNotEmpty() == true && lastItem != null &&
-                !isItemInInternalTranscript(lastItem.id)
-            publishMissedAuthenticationEvents(transcriptResponse.transcript, knownItemIds)
-            if (shouldFetchNextPage && lastItem != null) {
-                fetchTranscriptWith(startPosition = StartPosition { id = lastItem.id }, knownItemIds = knownItemIds)
-            }
-        }.onFailure { error ->
-            SDKLogger.logger.logError { "Error fetching transcript with startPosition $startPosition: ${error.localizedMessage}" }
-        }
+        } while (nextToken != null)
+        return items
     }
 
     override suspend fun getTranscript(
@@ -1119,6 +1149,7 @@ class ChatServiceImpl @Inject constructor(
             internalTranscript = mutableListOf()
         }
         deliveredAuthenticationEventIds.clear()
+        transcriptIdsAtDisconnect = null
 
         typingIndicatorTimer?.cancel()
         throttleTypingEventTimer?.cancel()

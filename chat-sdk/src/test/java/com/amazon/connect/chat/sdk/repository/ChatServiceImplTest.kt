@@ -59,6 +59,7 @@ import org.mockito.Mockito.times;
 import org.mockito.Mockito.`when`
 import org.mockito.MockitoAnnotations
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.mock
 import org.robolectric.RobolectricTestRunner
 import io.mockk.every
@@ -1333,11 +1334,14 @@ class ChatServiceImplTest {
 
         val events = mutableListOf<ChatEventPayload>()
         val collector = chatService.eventPublisher.onEach { events.add(it) }.launchIn(this)
+        // ChatSession always listens here; with a listener, getTranscript suspends while it publishes.
+        val transcriptListCollector = chatService.transcriptListPublisher.onEach { }.launchIn(this)
         advanceUntilIdle()
         beforeReconnect()
         eventSharedFlow.emit(ChatEventPayload(ChatEvent.ConnectionReEstablished))
         advanceUntilIdle()
         collector.cancel()
+        transcriptListCollector.cancel()
         return events
     }
 
@@ -1400,23 +1404,26 @@ class ChatServiceImplTest {
         assertTrue(events.none { it.chatEvent == ChatEvent.Authentication })
     }
 
-    @Test
-    fun test_reconnect_withAuthenticationEventOnFirstPage_stillFetchesNextPage() = runTest {
-        val lastKnown = Message(id = "msg-1", timeStamp = "2026-12-08T10:00:00.000Z", participant = "CUSTOMER", contentType = "text/plain", text = "Hi")
-        fun agentMessage(id: String, time: String) = Item {
-            this.id = id
-            contentType = "text/plain"
-            type = ChatItemType.Message
-            absoluteTime = time
-            content = "Message $id"
-            participantRole = ParticipantRole.Agent
-        }
+    private fun agentMessage(id: String, time: String) = Item {
+        this.id = id
+        contentType = "text/plain"
+        type = ChatItemType.Message
+        absoluteTime = time
+        content = "Message $id"
+        participantRole = ParticipantRole.Agent
+    }
 
-        // Publishing the page-1 event suspends; catch-up must still continue to page 2.
+    private val lastKnownMessage = Message(id = "msg-1", timeStamp = "2026-12-08T10:00:00.000Z", participant = "CUSTOMER", contentType = "text/plain", text = "Hi")
+
+    private fun authIds(events: List<ChatEventPayload>) =
+        events.filter { it.chatEvent == ChatEvent.Authentication }.map { it.eventObject?.id }
+
+    @Test
+    fun test_reconnect_followsNextTokenAndDeliversSignInResultFromPageTwo() = runTest {
         val events = reconnectWithCatchUp(
-            knownItems = listOf(lastKnown),
+            knownItems = listOf(lastKnownMessage),
             catchUpItems = listOf(
-                authItem("auth-initiated", ContentType.AUTHENTICATION_INITIATED, "2026-12-08T10:01:00.000Z"),
+                authItem("auth-cancelled", ContentType.AUTHENTICATION_CANCELLED, "2026-12-08T10:01:00.000Z"),
                 agentMessage("msg-page-1", "2026-12-08T10:02:00.000Z")
             ),
             nextPages = listOf(listOf(
@@ -1425,11 +1432,53 @@ class ChatServiceImplTest {
             ))
         )
 
-        verify(awsClient, times(2)).getTranscript(anyOrNull())
-        assertEquals(
-            listOf("auth-initiated", "auth-succeeded"),
-            events.filter { it.chatEvent == ChatEvent.Authentication }.map { it.eventObject?.id }
-        )
+        val requests = argumentCaptor<GetTranscriptRequest>()
+        verify(awsClient, times(2)).getTranscript(requests.capture())
+        assertEquals("Page 2 must be requested with page 1's nextToken", "page-2", requests.secondValue.nextToken)
+        assertEquals(listOf("auth-cancelled", "auth-succeeded"), authIds(events))
         assertTrue("Page 2 messages must not be lost", chatService.internalTranscript.any { it.id == "msg-page-2" })
+    }
+
+    @Test
+    fun test_reconnect_skipsInitiatedWhenItsResultWasAlsoMissed() = runTest {
+        val events = reconnectWithCatchUp(
+            knownItems = listOf(lastKnownMessage),
+            catchUpItems = listOf(
+                authItem("auth-initiated", ContentType.AUTHENTICATION_INITIATED, "2026-12-08T10:01:00.000Z"),
+                authItem("auth-succeeded", ContentType.AUTHENTICATION_SUCCESSFUL, "2026-12-08T10:02:00.000Z")
+            )
+        )
+
+        assertEquals("Only the result is delivered, so the app doesn't start sign-in again", listOf("auth-succeeded"), authIds(events))
+    }
+
+    @Test
+    fun test_reconnect_skipsInitiatedAcrossPages() = runTest {
+        val events = reconnectWithCatchUp(
+            knownItems = listOf(lastKnownMessage),
+            catchUpItems = listOf(authItem("auth-initiated", ContentType.AUTHENTICATION_INITIATED, "2026-12-08T10:01:00.000Z")),
+            nextPages = listOf(listOf(authItem("auth-failed", ContentType.AUTHENTICATION_FAILED, "2026-12-08T10:02:00.000Z")))
+        )
+
+        assertEquals(listOf("auth-failed"), authIds(events))
+    }
+
+    @Test
+    fun test_reconnect_deliversResultTheAppFetchedWhileDisconnected() = runTest {
+        // The first response answers the app's own getTranscript call; the second is the catch-up.
+        val events = reconnectWithCatchUp(
+            knownItems = listOf(lastKnownMessage),
+            catchUpItems = listOf(authItem("auth-succeeded", ContentType.AUTHENTICATION_SUCCESSFUL, "2026-12-08T10:01:00.000Z")),
+            nextPages = listOf(emptyList()),
+            beforeReconnect = {
+                eventSharedFlow.emit(ChatEventPayload(ChatEvent.ConnectionBroken))
+                advanceUntilIdle()
+                chatService.getTranscript(ScanDirection.FORWARD, SortKey.ASCENDING, 100, null, null)
+                advanceUntilIdle()
+                assertTrue(chatService.internalTranscript.any { it.id == "auth-succeeded" })
+            }
+        )
+
+        assertEquals(listOf("auth-succeeded"), authIds(events))
     }
 }
