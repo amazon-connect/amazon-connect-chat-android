@@ -203,7 +203,19 @@ object AppNetworkModule {
 }
 ```
 
-## 7. Validate your application
+## 7. Update custom `ChatSession` implementations
+
+`ChatSession` adds a property for Authenticate Customer flow block events:
+
+```kotlin
+var onAuthenticationEvent: ((Event?) -> Unit)?
+```
+
+`ChatSessionImpl` already implements it. If your app has its own class that implements `ChatSession`,
+such as a test fake, add the property or the class no longer compiles. `ChatEvent` also gains an
+`Authentication` entry, so an exhaustive `when` over `ChatEvent` needs a branch for it.
+
+## 8. Validate your application
 
 Before releasing:
 

@@ -687,6 +687,35 @@ Callback for when a participant leaves the chat. See [Event](#event).
 var onParticipantLeft: ((Event?) -> Unit)?
 ```
 --------------------
+#### `ChatSession.onAuthenticationEvent`
+Callback for Authenticate Customer flow block events in the current session. `event.contentType` is the `type` of one of these `ContentType` values: `AUTHENTICATION_INITIATED`, `AUTHENTICATION_SUCCESSFUL`, `AUTHENTICATION_FAILED`, `AUTHENTICATION_TIMEOUT`, `AUTHENTICATION_EXPIRED` or `AUTHENTICATION_CANCELLED`. For an `AUTHENTICATION_INITIATED` event, `event.text` is the event's `Content` JSON string, which holds the `SessionId` for `GetAuthenticationUrl`. The other events have no `Content`, so their `text` is empty. See [Event](#event).
+
+Events that arrive while the WebSocket is disconnected are delivered once the connection is re-established and the missed transcript is fetched, in transcript order. This includes events that the app's own `getTranscript` call stored while the connection was down. A missed `AUTHENTICATION_INITIATED` event that is followed by a later authentication event is not delivered: that sign-in already has a result, so only the result is delivered. Each event is delivered at most once.
+
+Events loaded with the transcript when a chat is started or resumed appear in the transcript only and do not trigger this callback. Android often stops a backgrounded app while the customer signs in in the browser. When the app relaunches and resumes the chat, it connects as a new connection, not a reconnect, so this callback doesn't report the sign-in result. The same applies when the flow reaches the Authenticate Customer block before the WebSocket connects. To recover the state, check the latest authentication item in the transcript from `onTranscriptUpdated` after you start or resume a chat:
+
+- `AUTHENTICATION_SUCCESSFUL`, `AUTHENTICATION_FAILED`, `AUTHENTICATION_TIMEOUT`, `AUTHENTICATION_EXPIRED` or `AUTHENTICATION_CANCELLED`: the sign-in finished with that result.
+- `AUTHENTICATION_INITIATED`: sign-in is still pending, and its `text` holds the `SessionId`. `GetAuthenticationUrl` only accepts a `SessionId` within one minute of the `initiated` event. After that, the flow waits until the block's timeout.
+
+```
+var onAuthenticationEvent: ((Event?) -> Unit)?
+```
+
+Example: get the sign-in URL when the flow starts authentication.
+
+```kotlin
+chatSession.onAuthenticationEvent = { event ->
+    if (event?.contentType == ContentType.AUTHENTICATION_INITIATED.type) {
+        val sessionId = event.text?.let { runCatching { JSONObject(it).getString("SessionId") }.getOrNull() }
+        val connectionToken = chatSession.getConnectionDetailsProvider().getConnectionDetails()?.connectionToken
+        if (sessionId != null && connectionToken != null) {
+            // Call GetAuthenticationUrl with sessionId, your redirect URI, and connectionToken.
+        }
+    }
+}
+```
+
+--------------------
 
 ## Classes and Structs
 

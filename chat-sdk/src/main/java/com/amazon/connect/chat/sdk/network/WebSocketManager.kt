@@ -327,7 +327,10 @@ class WebSocketManagerImpl @Inject constructor(
                         ContentType.TRANSFER_SUCCEEDED, ContentType.TRANSFER_FAILED,
                         ContentType.PARTICIPANT_IDLE, ContentType.PARTICIPANT_RETURNED,
                         ContentType.PARTICIPANT_INVITED, ContentType.AUTO_DISCONNECTION,
-                        ContentType.CHAT_REHYDRATED ->
+                        ContentType.CHAT_REHYDRATED,
+                        ContentType.AUTHENTICATION_INITIATED, ContentType.AUTHENTICATION_SUCCESSFUL,
+                        ContentType.AUTHENTICATION_FAILED, ContentType.AUTHENTICATION_TIMEOUT,
+                        ContentType.AUTHENTICATION_EXPIRED, ContentType.AUTHENTICATION_CANCELLED ->
                             createCommonEvent(jsonObject, jsonString)
                         else -> {
                             SDKLogger.logger.logWarn{"WebSocket: Unknown event: $contentType"}
@@ -458,7 +461,13 @@ class WebSocketManagerImpl @Inject constructor(
                 ContentType.LEFT,
                 ContentType.ENDED,
                 ContentType.TRANSFER_SUCCEEDED,
-                ContentType.TRANSFER_FAILED -> createCommonEvent(jsonObject, rawData)
+                ContentType.TRANSFER_FAILED,
+                ContentType.AUTHENTICATION_INITIATED,
+                ContentType.AUTHENTICATION_SUCCESSFUL,
+                ContentType.AUTHENTICATION_FAILED,
+                ContentType.AUTHENTICATION_TIMEOUT,
+                ContentType.AUTHENTICATION_EXPIRED,
+                ContentType.AUTHENTICATION_CANCELLED -> createCommonEvent(jsonObject, rawData)
                 else -> null
             }
             
@@ -475,6 +484,12 @@ class WebSocketManagerImpl @Inject constructor(
                 ContentType.ENDED -> ChatEvent.ChatEnded
                 ContentType.TRANSFER_SUCCEEDED -> ChatEvent.TransferSucceeded
                 ContentType.TRANSFER_FAILED -> ChatEvent.TransferFailed
+                ContentType.AUTHENTICATION_INITIATED,
+                ContentType.AUTHENTICATION_SUCCESSFUL,
+                ContentType.AUTHENTICATION_FAILED,
+                ContentType.AUTHENTICATION_TIMEOUT,
+                ContentType.AUTHENTICATION_EXPIRED,
+                ContentType.AUTHENTICATION_CANCELLED -> ChatEvent.Authentication
                 else -> null
             }
             
